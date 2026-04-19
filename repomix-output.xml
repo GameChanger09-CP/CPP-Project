@@ -1,0 +1,685 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+Data_Server/
+  dataServer.cpp
+  dataServer.h
+  helperFunctions.cpp
+  helperFunctions.h
+Remote_Client/
+  remoteClient.cpp
+  remoteClient.h
+CMakeLists.txt
+Makefile
+README.md
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="Data_Server/dataServer.cpp">
+#include "dataServer.h"
+#include "helperFunctions.h"
+
+// Globals
+queue<string> clients;
+pthread_mutex_t pool_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t pool_cond = PTHREAD_COND_INITIALIZER;
+pthread_cond_t full_pool = PTHREAD_COND_INITIALIZER;
+
+map<int, int> unsatisfied_clients; 
+pthread_mutex_t uc_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+map<int, pthread_mutex_t> socketmap;
+pthread_mutex_t socket_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+// Thread-safe console printing mutex
+pthread_mutex_t print_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+int thread_pool_size;
+int queue_size;
+int block_size;
+int PORT;
+
+int main(int argc, char **argv){
+
+    if (argc != 9){
+        std::cerr << "Usage: ./dataServer -p <port> -s <thread_pool_size> -q <queue_size> -b <block_size>\n";
+        exit(1);
+    }
+    
+    int cc;
+    while ((cc = getopt(argc, argv, "p:s:q:b:")) != -1){
+        switch(cc){
+            case 'p': PORT = atoi(optarg); break;
+            case 's': thread_pool_size = atoi(optarg); break;
+            case 'q': queue_size = atoi(optarg); break;
+            case 'b': block_size = atoi(optarg); break;
+            default:
+                std::cerr << "Usage: ./dataServer -p <port> -s <thread_pool_size> -q <queue_size> -b <block_size>\n";
+                exit(1);
+        }
+    }
+
+    std::cout << "\n[Server Configuration]\n";
+    std::cout << "Port: " << PORT << "\n";
+    std::cout << "Thread Pool Size: " << thread_pool_size << "\n";
+    std::cout << "Queue Size: " << queue_size << "\n";
+    std::cout << "Block Size: " << block_size << "\n\n";
+
+    // Initialize thread pool 
+    std::vector<pthread_t> thread_pool(thread_pool_size);
+    for(int i = 0; i < thread_pool_size; i++){
+        pthread_create(&thread_pool[i], NULL, worker_thread, NULL);
+    }
+
+    // AF_INET: IPv4, SOCK_STREAM: TCP
+    int socketFD = errorcheck(socket(AF_INET, SOCK_STREAM, 0), "creating socket");
+
+    bind_port(socketFD, PORT);
+    std::cout << "Server successfully initialized.\n";
+    
+    errorcheck(listen(socketFD, BACKLOG), "listen");
+    std::cout << "Listening for connections on port " << PORT << "...\n\n";
+
+    while(1){
+        struct sockaddr_in addr;
+        socklen_t addr_len = sizeof(addr);
+        int connectFD;
+        
+        errorcheck(connectFD = accept(socketFD, (SA*) &addr, &addr_len), "accept connection");            
+        
+        pthread_mutex_lock(&print_mutex);
+        std::cout << "[Network] Accepted connection from " << inet_ntoa(addr.sin_addr) << "\n";
+        pthread_mutex_unlock(&print_mutex);
+
+        // Safe integer casting to avoid dynamic allocation leaks
+        intptr_t clientSocket = connectFD;
+
+        pthread_mutex_lock(&socket_mutex);
+        if(socketmap.find(connectFD) == socketmap.end()){
+            pthread_mutex_t new_socket_mutex = PTHREAD_MUTEX_INITIALIZER;
+            socketmap.insert(std::make_pair(connectFD, new_socket_mutex));
+        }
+        pthread_mutex_unlock(&socket_mutex);
+
+        pthread_t com_thread;
+        pthread_create(&com_thread, NULL, get_client_request, (void*)clientSocket);
+        pthread_detach(com_thread);
+    }
+    
+    return 0; 
+}
+</file>
+
+<file path="Data_Server/dataServer.h">
+#ifndef DATASERVER_H
+#define DATASERVER_H
+
+#include <iostream>
+#include <string>
+#include <map>
+#include <vector>
+#include <unistd.h>
+#include <fcntl.h>
+#include <cstring>
+#include <iterator>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <errno.h>
+#include <sys/wait.h>
+#include <queue>
+#include <thread>
+#include <dirent.h>
+#include <sys/ioctl.h> 
+#include <sys/socket.h>
+#include <pthread.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+
+#define BACKLOG 1280
+#define SA struct sockaddr
+
+using std::queue;
+using std::string;
+using std::map;
+
+// Execution queue
+extern queue<string> clients; 
+
+// Map of requests for each socket
+extern map<int, int> unsatisfied_clients; 
+
+// Mutexes and Condition Variables
+extern pthread_mutex_t uc_mutex;
+extern pthread_mutex_t pool_mutex;
+extern pthread_cond_t pool_cond;
+extern pthread_cond_t full_pool;
+
+// Thread-safe console printing
+extern pthread_mutex_t print_mutex;
+
+// Configuration variables
+extern int block_size;
+extern int thread_pool_size;
+extern int queue_size;
+
+// Map socket to mutex to ensure isolated writes
+extern map<int, pthread_mutex_t> socketmap;
+extern pthread_mutex_t socket_mutex;
+
+#endif
+</file>
+
+<file path="Data_Server/helperFunctions.cpp">
+#include "helperFunctions.h"
+
+int errorcheck(int i, const char * message){
+    if (i == -1){
+        std::cerr << "Error Encountered: " << message << " | Errno: " << errno << std::endl;
+        _exit(1);
+    }
+    return i;
+}
+
+void safe_print(const string& msg) {
+    pthread_mutex_lock(&print_mutex);
+    std::cout << msg << std::endl;
+    pthread_mutex_unlock(&print_mutex);
+}
+
+int bind_port(int socketFD, short port){
+    struct sockaddr_in server;
+    server.sin_family = AF_INET;
+    server.sin_addr.s_addr = htonl(INADDR_ANY);
+    server.sin_port = htons(port);
+
+    int opt = 1;
+    setsockopt(socketFD, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    return errorcheck(bind(socketFD, (SA *) &server, sizeof(server)), "binding socket");
+}
+
+void* get_client_request(void* conFD){
+    int connectFD = (intptr_t)conFD;
+    int buffer_size = 4096;
+    
+    size_t bytes_read;
+    std::vector<char> buff(buffer_size, '\0');
+    string dirpath = "";
+
+    while((bytes_read = read(connectFD, buff.data(), buffer_size)) > 0){
+        dirpath += buff.data();
+        std::fill(buff.begin(), buff.end(), '\0');
+        if (bytes_read < buffer_size) break;
+    }
+
+    errorcheck(bytes_read, "read from socket");
+
+    safe_print("[Comm Thread " + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id())) + 
+               "]: Scanning directory: " + dirpath);
+
+    count_files(dirpath, connectFD);
+
+    uint32_t server_block_size = htonl(block_size);
+    write(connectFD, &server_block_size, sizeof(uint32_t));
+
+    int counter = unsatisfied_clients[connectFD];
+    uint32_t count = htonl(counter);
+    write(connectFD, &count, sizeof(uint32_t));
+
+    katalog(dirpath, connectFD);
+
+    return NULL;
+}
+
+void count_files(string dirpath, int connectFD){
+    if(dirpath.back() == '\0') dirpath.pop_back();
+    if(dirpath.back() != '/') dirpath += "/";
+
+    DIR *dir;
+    struct dirent *ent;
+    
+    if ((dir = opendir(dirpath.c_str())) != NULL) {
+        while ((ent = readdir(dir)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+            
+            string pathfile = dirpath + ent->d_name;
+            struct stat pathINFO;
+            stat(pathfile.c_str(), &pathINFO);
+            
+            if(S_ISREG(pathINFO.st_mode)){
+                pthread_mutex_lock(&uc_mutex);
+                if(unsatisfied_clients.find(connectFD) == unsatisfied_clients.end()){
+                    unsatisfied_clients.insert(std::make_pair(connectFD, 1));
+                } else {
+                    unsatisfied_clients[connectFD] += 1;
+                }
+                pthread_mutex_unlock(&uc_mutex);
+            }
+            else if(S_ISDIR(pathINFO.st_mode)){
+                count_files(pathfile, connectFD);
+            }
+        }
+        closedir(dir);
+    } else {
+        errorcheck(-1, "opening directory for counting");
+    }
+}
+
+void katalog(string dirpath, int connectFD){
+    if(dirpath.back() == '\0') dirpath.pop_back();
+    if(dirpath.back() != '/') dirpath += "/";
+    
+    DIR *dir;
+    struct dirent *ent;
+    
+    if ((dir = opendir(dirpath.c_str())) != NULL) {
+        while ((ent = readdir(dir)) != NULL) {
+            if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+            
+            string pathfile = dirpath + ent->d_name;
+            struct stat pathINFO;
+            stat(pathfile.c_str(), &pathINFO);
+            
+            if(S_ISREG(pathINFO.st_mode)){
+                string client_and_file = std::to_string(connectFD) + " " + pathfile;
+                
+                pthread_mutex_lock(&pool_mutex);
+                while(clients.size() >= queue_size) {
+                    pthread_cond_wait(&full_pool, &pool_mutex);
+                }
+                
+                safe_print("[Comm Thread]: Enqueued file: " + pathfile);
+
+                clients.push(client_and_file);
+                pthread_cond_signal(&pool_cond);                   
+                pthread_mutex_unlock(&pool_mutex);
+            }
+            else if(S_ISDIR(pathINFO.st_mode)){
+                katalog(pathfile, connectFD);
+            }
+        }
+        closedir(dir);
+    } else {
+        errorcheck(-1, "opening directory for cataloging");
+    }
+}
+
+void* worker_thread(void* argi){
+    while(1){
+        pthread_mutex_lock(&pool_mutex);
+        while(clients.empty()) {
+            pthread_cond_wait(&pool_cond, &pool_mutex);   
+        }
+            
+        string clientrequest = clients.front();
+        clients.pop();
+
+        safe_print("[Worker Thread " + std::to_string(std::hash<std::thread::id>()(std::this_thread::get_id())) + 
+                   "]: Processing task");
+        
+        pthread_cond_signal(&full_pool);
+        pthread_mutex_unlock(&pool_mutex);
+
+        handle_client_request(clientrequest);
+    }
+    return NULL;
+}
+
+void* handle_client_request(string client_request){
+    size_t space_pos = client_request.find(' ');
+    int connectFD = stoi(client_request.substr(0, space_pos));
+    string file_in_question = client_request.substr(space_pos + 1);
+    file_in_question += '\0'; 
+
+    pthread_mutex_lock(&socket_mutex);
+    if(socketmap.find(connectFD) == socketmap.end()){
+        errorcheck(-1, "mutex for socket unavailable");
+    }
+    pthread_mutex_unlock(&socket_mutex);
+
+    pthread_mutex_lock(&socketmap[connectFD]);
+
+    int FDR = errorcheck(open(file_in_question.c_str(), O_RDONLY), "open file");
+
+    uint32_t name_size = htonl(file_in_question.length());
+    write(connectFD, &name_size, sizeof(uint32_t));
+    write(connectFD, file_in_question.c_str(), file_in_question.length());
+
+    struct stat metadata;
+    stat(file_in_question.c_str(), &metadata);
+    uint32_t file_size = htonl(metadata.st_size);
+    write(connectFD, &file_size, sizeof(uint32_t));
+
+    // Replaced VLA with std::vector
+    std::vector<char> buff(block_size, '\0');
+    size_t bytes_read;
+    
+    while((bytes_read = read(FDR, buff.data(), block_size)) > 0){
+        write(connectFD, buff.data(), bytes_read);
+    }
+
+    close(FDR);
+
+    pthread_mutex_lock(&uc_mutex);
+    if(unsatisfied_clients.find(connectFD) == unsatisfied_clients.end()){
+        errorcheck(-1, "map unsatisfied_clients doesn't have this key");
+    }
+    else if(unsatisfied_clients[connectFD] > 1){ 
+        unsatisfied_clients[connectFD] -= 1;
+    }
+    else { 
+        unsatisfied_clients.erase(connectFD);
+        close(connectFD);
+    }
+    pthread_mutex_unlock(&uc_mutex);
+    pthread_mutex_unlock(&socketmap[connectFD]);
+
+    return NULL;
+}
+</file>
+
+<file path="Data_Server/helperFunctions.h">
+#ifndef HELPERFUNCTIONS_H
+#define HELPERFUNCTIONS_H
+
+#include "dataServer.h"
+
+// Error handler
+int errorcheck(int i, const char * message);
+
+// Thread-safe print utility
+void safe_print(const string& msg);
+
+// Binding function
+int bind_port(int socketFD, short port);
+
+// Worker thread function to send a file
+void* handle_client_request(string client_request);
+
+// Handles socket request
+void* get_client_request(void* conFD);
+
+// Worker thread function that awaits assignments
+void* worker_thread(void* argi);
+
+// Adds all the dirpath files recursively in the queue
+void katalog(string dirpath, int connectFD);
+
+// Similar function that adds the number of files in the map
+void count_files(string dirpath, int connectFD);
+
+#endif
+</file>
+
+<file path="Remote_Client/remoteClient.cpp">
+#include "remoteClient.h"
+
+int main(int argc, char *argv[]){
+
+    int port, sockFD;     
+    struct hostent *server_ip;
+    char *directory = nullptr;
+
+    if (argc != 7){
+        std::cerr << "Usage: ./remoteClient -i <server_ip> -p <server_port> -d <directory>\n";
+        exit(1);
+    }
+    
+    int cc;
+    while ((cc = getopt(argc, argv, "i:p:d:")) != -1){
+        switch(cc){
+            case 'i':
+                if ((server_ip = gethostbyname(optarg)) == NULL){
+                    herror("gethostbyname");
+                    exit(1);
+                }
+                break;
+            case 'p': port = atoi(optarg); break;
+            case 'd': directory = optarg; break;
+            default:
+                std::cerr << "Usage: ./remoteClient -i <server_ip> -p <server_port> -d <directory>\n";
+                exit(1);
+        }
+    }
+
+    std::cout << "\n[Client Configuration]\n";
+    std::cout << "Server IP: " << server_ip->h_name << "\n";
+    std::cout << "Port: " << port << "\n";
+    std::cout << "Directory: " << directory << "\n\n";
+
+    struct sockaddr_in server;
+    errorcheck(sockFD = socket(AF_INET, SOCK_STREAM, 0), "socket");
+
+    server.sin_family = AF_INET;
+    memcpy(&server.sin_addr, server_ip->h_addr, server_ip->h_length);
+    server.sin_port = htons(port);
+
+    errorcheck(connect(sockFD, (SA *) &server, sizeof(server)), "connect");
+    std::cout << "Established Connection to: " << inet_ntoa(server.sin_addr) << " on port: " << port << "\n\n";
+    
+    std::string folder(directory);
+    folder += '\0';
+    errorcheck(write(sockFD, folder.c_str(), folder.length()), "write path");
+
+    size_t bytes_read = 0;
+    uint32_t server_block_size;
+    bytes_read = read(sockFD, &server_block_size, sizeof(uint32_t));
+    if(bytes_read != sizeof(uint32_t)) errorcheck(-1, "read block size");
+
+    uint32_t block_size = ntohl(server_block_size);
+
+    uint32_t folder_file_count;
+    bytes_read = read(sockFD, &folder_file_count, sizeof(uint32_t));
+    if(bytes_read != sizeof(uint32_t)) errorcheck(-1, "read file count");
+    uint32_t file_count = ntohl(folder_file_count);
+
+    std::vector<char> buff(block_size, '\0');
+
+    for(uint32_t i = 0; i < file_count; i++){
+        uint32_t name_size;
+        bytes_read = read(sockFD, &name_size, sizeof(uint32_t));
+        if(bytes_read != sizeof(uint32_t)) errorcheck(-1, "read name size");
+        
+        uint32_t filepath_size = ntohl(name_size);
+
+        // VLA replaced with vector
+        std::vector<char> path_buff(filepath_size + 1, '\0');
+        bytes_read = read(sockFD, path_buff.data(), filepath_size);
+        if(bytes_read != filepath_size) errorcheck(-1, "read path name");
+
+        std::string filename(path_buff.data());
+
+        // Safe directory string copy for dirname
+        char* dir_copy = strdup(filename.c_str());
+        char* dir_path = dirname(dir_copy);
+        
+        struct stat dirStat;
+        if(!(stat(dir_path, &dirStat) == 0 && S_ISDIR(dirStat.st_mode))){
+            std::string cmd = "mkdir -p " + std::string(dir_path);
+            system(cmd.c_str());
+        }
+        free(dir_copy);
+
+        struct stat fileStat;
+        if(stat(filename.c_str(), &fileStat) == 0 && S_ISREG(fileStat.st_mode)){
+            std::string cmd = "rm " + filename;
+            system(cmd.c_str());
+        }
+
+        int fd = errorcheck(open(filename.c_str(), O_WRONLY | O_CREAT, 0644), "open file");
+
+        uint32_t file_sizeH;
+        bytes_read = read(sockFD, &file_sizeH, sizeof(uint32_t));
+        if(bytes_read != sizeof(uint32_t)) errorcheck(-1, "read file size");
+        size_t file_size = ntohl(file_sizeH);
+        
+        std::fill(buff.begin(), buff.end(), '\0');
+        
+        while(file_size != 0){
+            size_t to_read = (file_size > block_size) ? block_size : file_size;
+            
+            bytes_read = read(sockFD, buff.data(), to_read);
+            if(bytes_read != to_read) errorcheck(-1, "read file payload");
+            
+            file_size -= bytes_read;
+
+            int dd = write(fd, buff.data(), bytes_read);
+            if (dd != bytes_read) errorcheck(-1, "write to file");
+
+            std::fill(buff.begin(), buff.end(), '\0');
+        }
+        
+        close(fd);
+        std::cout << "[Success] Received: " << filename << "\n";
+    }
+    close(sockFD);
+    return 0;
+}
+
+int errorcheck(int i, const char * message){
+    if (i == -1){
+        std::cerr << "Error Encountered: " << message << " | Errno: " << errno << std::endl;
+        _exit(1);
+    }
+    return i;
+}
+</file>
+
+<file path="Remote_Client/remoteClient.h">
+#ifndef REMOTECLIENT_H
+#define REMOTECLIENT_H
+
+#include <iostream>
+#include <unistd.h>
+#include <cstring>
+#include <string>
+#include <cstdio>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <errno.h>
+#include <sys/wait.h>
+#include <thread>
+#include <vector>
+#include <dirent.h>
+#include <libgen.h>
+#include <sys/socket.h>
+#include <pthread.h>
+#include <sys/ioctl.h> 
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+
+// Error handler
+int errorcheck(int i, const char * message);
+
+#define SA struct sockaddr
+
+#endif
+</file>
+
+<file path="CMakeLists.txt">
+cmake_minimum_required(VERSION 3.10)
+project(TCPSyncServer)
+
+set(CMAKE_CXX_STANDARD 14)
+set(CMAKE_CXX_STANDARD_REQUIRED True)
+
+add_executable(server Data_Server/dataServer.cpp Data_Server/helperFunctions.cpp)
+target_link_libraries(server pthread)
+
+add_executable(client Remote_Client/remoteClient.cpp)
+target_link_libraries(client pthread)
+</file>
+
+<file path="Makefile">
+CXX = g++
+CXXFLAGS = -std=c++14 -pthread -Wall -Wextra -O2
+
+all: server client
+
+server: Data_Server/helperFunctions.o Data_Server/dataServer.o
+	$(CXX) $(CXXFLAGS) -o Data_Server/dataServer Data_Server/dataServer.o Data_Server/helperFunctions.o
+
+client: Remote_Client/remoteClient.o
+	$(CXX) $(CXXFLAGS) -o Remote_Client/remoteClient Remote_Client/remoteClient.o
+
+Remote_Client/remoteClient.o: Remote_Client/remoteClient.cpp Remote_Client/remoteClient.h
+	$(CXX) $(CXXFLAGS) -c Remote_Client/remoteClient.cpp -o Remote_Client/remoteClient.o
+
+Data_Server/helperFunctions.o: Data_Server/helperFunctions.cpp Data_Server/helperFunctions.h Data_Server/dataServer.h
+	$(CXX) $(CXXFLAGS) -c Data_Server/helperFunctions.cpp -o Data_Server/helperFunctions.o
+
+Data_Server/dataServer.o: Data_Server/dataServer.cpp Data_Server/dataServer.h Data_Server/helperFunctions.h
+	$(CXX) $(CXXFLAGS) -c Data_Server/dataServer.cpp -o Data_Server/dataServer.o
+
+clean:
+	rm -f Remote_Client/remoteClient Data_Server/dataServer Remote_Client/*.o Data_Server/*.o
+</file>
+
+<file path="README.md">
+# Multithreaded TCP Client-Server Synchronization
+
+A robust, production-ready multithreaded TCP Client-Server architecture implemented in modern C++ utilizing POSIX sockets and pthreads. This system handles recursive directory synchronization, allowing a remote client to seamlessly replicate deep folder hierarchies from the server.
+
+## Architecture & Implementation
+
+The architecture is designed to handle multiple concurrent network synchronization requests efficiently, avoiding common pitfalls like dynamic memory leaks and race conditions.
+
+- **Concurrency Model:** Utilizes a custom thread pool pattern. The server spawns **Communication Threads** to handle incoming client socket connections, delegating file I/O and network transmission tasks to an optimized pool of **Worker Threads**.
+- **Thread Synchronization:** Concurrency safety is strictly managed using `pthread_mutex` and `pthread_cond_t`. A socket-specific mutex mapping ensures that multiple worker threads do not write to the same client socket descriptor simultaneously. Console logging is also thread-safe.
+- **Memory Safety:** Strictly adheres to standard C++ containers (`std::vector`, `std::string`) avoiding unsafe Variable Length Arrays (VLAs) and manual C-string copy logic, making the program resilient against stack overflow vulnerabilities during large block transmissions.
+- **Reliability:** Built on top of TCP, guaranteeing ordered and intact packet delivery across the network.
+
+## Prerequisites & Compilation
+
+Requires a C++14 compatible compiler (e.g., GCC 5+) and Make.
+
+To compile the entire suite with optimizations:
+```bash
+make all
+</file>
+
+</files>
